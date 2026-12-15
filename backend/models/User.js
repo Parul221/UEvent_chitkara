@@ -43,7 +43,10 @@ const userSchema = new mongoose.Schema({
   isVerified: {
     type: Boolean,
     default: false
-  }
+  },
+
+  lastLoginAt: { type: Date, default: null },
+  loginCount: { type: Number, default: 0 } 
 }, { timestamps: true });
 
 module.exports = mongoose.model("User", userSchema);

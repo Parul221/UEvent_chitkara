@@ -1,3 +1,4 @@
+
 const User = require("../models/User");
 const Otp = require("../models/Otp");
 const generateOtp = require("../utils/generateOtp");
@@ -5,6 +6,12 @@ const sendOtpMail = require("../utils/sendOtpMail");
 const jwt = require("jsonwebtoken");
 const jwtConfig = require("../config/jwt");
 const bcrypt = require("bcryptjs");
+
+function isChitkaraEmail(email) {
+  return /^[^\s@]+@chitkara\.edu\.in$/i.test(
+    String(email || "").trim()
+  );
+}
 
 function toStudentProfile(user) {
   if (!user) return null;
@@ -32,11 +39,21 @@ function signStudentToken(user) {
 }
 
 /* =========================
-   REGISTER (NEW - SAFE)
+   REGISTER
 ========================= */
 exports.register = async (req, res) => {
   try {
-    const { name, userId, department, email, password, group, semester, year, residence } = req.body;
+    const {
+      name,
+      userId,
+      department,
+      email,
+      password,
+      group,
+      semester,
+      year,
+      residence
+    } = req.body;
 
     if (!name || !userId || !department || !email || !password) {
       return res.status(400).json({
@@ -46,8 +63,14 @@ exports.register = async (req, res) => {
 
     const normalizedEmail = String(email).trim().toLowerCase();
 
-    // check if already exists
+    if (!isChitkaraEmail(normalizedEmail)) {
+      return res.status(400).json({
+        message: "Only @chitkara.edu.in email addresses are allowed"
+      });
+    }
+
     const existing = await User.findOne({ email: normalizedEmail });
+
     if (existing && existing.password && existing.name && existing.userId) {
       return res.status(400).json({
         message: "User already exists"
@@ -55,6 +78,7 @@ exports.register = async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+
     const payload = {
       name,
       userId,
@@ -69,8 +93,13 @@ exports.register = async (req, res) => {
     };
 
     let savedUser;
+
     if (existing) {
-      savedUser = await User.findByIdAndUpdate(existing._id, payload, { new: true });
+      savedUser = await User.findByIdAndUpdate(
+        existing._id,
+        payload,
+        { new: true }
+      );
     } else {
       savedUser = await User.create(payload);
     }
@@ -107,9 +136,15 @@ exports.loginOrRegister = async (req, res) => {
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
+
+    if (!isChitkaraEmail(normalizedEmail)) {
+      return res.status(400).json({
+        message: "Only @chitkara.edu.in email addresses are allowed"
+      });
+    }
+
     let user = await User.findOne({ email: normalizedEmail });
 
-    // 👉 auto create if not exists (OTP flow)
     if (!user) {
       user = await User.create({
         email: normalizedEmail,
@@ -159,7 +194,16 @@ exports.verifyOtp = async (req, res) => {
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
-    const otpRecord = await Otp.findOne({ email: normalizedEmail }).sort({ createdAt: -1 });
+
+    if (!isChitkaraEmail(normalizedEmail)) {
+      return res.status(400).json({
+        message: "Only @chitkara.edu.in email addresses are allowed"
+      });
+    }
+
+    const otpRecord = await Otp.findOne({
+      email: normalizedEmail
+    }).sort({ createdAt: -1 });
 
     if (!otpRecord) {
       return res.status(400).json({
@@ -181,9 +225,15 @@ exports.verifyOtp = async (req, res) => {
 
     const user = await User.findOneAndUpdate(
       { email: normalizedEmail },
-      { isVerified: true },
+      { isVerified: true, lastLoginAt: new Date(), $inc: { loginCount: 1 } },
       { new: true }
     );
+
+    if (!user) {
+      return res.status(404).json({
+        message: "User not found"
+      });
+    }
 
     await Otp.deleteMany({ email: normalizedEmail });
 
@@ -204,24 +254,48 @@ exports.verifyOtp = async (req, res) => {
   }
 };
 
+
 exports.getProfile = async (req, res) => {
   try {
     const user = await User.findOne({ email: req.user.email });
-    if (!user) return res.status(404).json({ message: "Profile not found" });
 
-    return res.json({ user: toStudentProfile(user) });
+    if (!user) {
+      return res.status(404).json({
+        message: "Profile not found"
+      });
+    }
+
+    return res.json({
+      user: toStudentProfile(user)
+    });
+
   } catch (error) {
     console.error(error);
-    return res.status(500).json({ message: "Failed to fetch profile" });
+    return res.status(500).json({
+      message: "Failed to fetch profile"
+    });
   }
 };
 
+
 exports.updateProfile = async (req, res) => {
   try {
-    const allowed = ["name", "userId", "department", "group", "semester", "year", "residence"];
+    const allowed = [
+      "name",
+      "userId",
+      "department",
+      "group",
+      "semester",
+      "year",
+      "residence"
+    ];
+
     const updates = {};
+
     allowed.forEach((key) => {
-      if (req.body[key] !== undefined) updates[key] = req.body[key];
+      if (req.body[key] !== undefined) {
+        updates[key] = req.body[key];
+      }
     });
 
     const user = await User.findOneAndUpdate(
@@ -229,14 +303,22 @@ exports.updateProfile = async (req, res) => {
       updates,
       { new: true }
     );
-    if (!user) return res.status(404).json({ message: "Profile not found" });
+
+    if (!user) {
+      return res.status(404).json({
+        message: "Profile not found"
+      });
+    }
 
     return res.json({
       message: "Profile updated",
       user: toStudentProfile(user)
     });
+
   } catch (error) {
     console.error(error);
-    return res.status(500).json({ message: "Failed to update profile" });
+    return res.status(500).json({
+      message: "Failed to update profile"
+    });
   }
 };

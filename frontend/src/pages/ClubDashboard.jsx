@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { API_BASE } from "../config/api";
 import BackButton from "../components/BackButton";
+import PosterGenerator from "../components/PosterGenerator";
+
 import {
   LayoutDashboard,
   CalendarPlus2,
@@ -64,6 +66,7 @@ export default function ClubDashboard() {
     image: "",
   });
   const [imagePreview, setImagePreview] = useState("");
+  const [showPoster, setShowPoster] = useState(false);
 
   const token = localStorage.getItem("clubToken");
   const clubInfo = JSON.parse(localStorage.getItem("clubInfo") || "{}");
@@ -800,6 +803,14 @@ export default function ClubDashboard() {
                   className="w-full glass-input p-3 mt-1 rounded-xl text-xs text-white border border-white/10 focus:border-red-500/50 outline-none resize-none"
                 />
               </div>
+              
+            {showPoster && (
+  <PosterGenerator
+    onClose={() => setShowPoster(false)}
+    defaults={{ clubName: clubInfo.name, title: form.title, date: form.date, time: form.time, location: form.location }}
+    onUse={(dataUrl) => { setImagePreview(dataUrl); setForm((s) => ({ ...s, image: dataUrl })); }}
+  />
+)}
 
               {/* Cover Artwork Uploader */}
               <div>
@@ -823,7 +834,15 @@ export default function ClubDashboard() {
                         className="px-2.5 py-1 rounded-lg border border-white/10 text-[10px] font-bold hover:bg-white/5 transition"
                       >
                         Remove Cover
+
                       </button>
+                      <button
+  type="button"
+  onClick={() => setShowPoster(true)}
+  className="px-2.5 py-1 rounded-lg border border-red-500/40 text-[10px] font-bold text-red-300 hover:bg-red-500/10 transition"
+>
+  Create poster with AI
+</button>
                     </div>
                   </div>
                 </div>

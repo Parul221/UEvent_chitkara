@@ -1,3 +1,4 @@
+
 import React, { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import API from "../services/api";
@@ -44,7 +45,7 @@ export default function Otp() {
       saveStudentSession(res.data.token, res.data.user);
 
       alert("OTP verified");
-      navigate("/", { replace: true });
+      navigate("/home", { replace: true });
 
     } catch (error) {
       alert(error.response?.data?.message || "OTP failed");

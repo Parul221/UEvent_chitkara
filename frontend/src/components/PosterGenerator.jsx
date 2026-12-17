@@ -1,3 +1,20 @@
+// frontend/src/components/PosterGenerator.jsx
+// ------------------------------------------------------------------
+// WHAT THIS COMPONENT DOES (simple words):
+//   1. The club types basic info (title, date, venue...).
+//   2. We make 4 poster designs.
+//   3. AI paints a different BACKGROUND picture for each design.
+//   4. OUR CODE writes the text (title, date, venue) on top using a <canvas>.
+//   5. The club picks one -> it becomes the event banner (or they download it).
+//
+// WHY don't we let the AI write the text?
+//   Image AIs are bad at spelling ("CodeSprnit 2O26"). So: AI = art, our code = text.
+//   That way the title/date on the poster is always 100% correct.
+//
+// WHAT IF the AI service is slow or down?
+//   Every poster is drawn instantly with a gradient background first.
+//   AI art replaces it when (and if) it arrives. The feature never "fails".
+// ------------------------------------------------------------------
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { API_BASE } from "../config/api";
@@ -31,7 +48,7 @@ const VARIANTS = [
   {
     id: "soft",
     name: "Soft Minimal",
-    style: "soft pastel colors, minimal clean composition, airy natural light, gentle gradient",
+    style: "bright pastel colors, flat vector illustration, simple friendly shapes, clean modern design",
     from: "#e0f2fe", to: "#fde68a", accent: "#be123c", text: "#0f172a",
     overlay: "255,255,255", align: "left", weight: 700, shadow: false,
     font: "'Segoe UI', 'Helvetica Neue', Arial, sans-serif", seed: 33,
@@ -47,11 +64,17 @@ const VARIANTS = [
 ];
 
 // NOTE: never write the word "poster" here - the AI then draws a poster hanging on a wall.
-const PROMPT_SUFFIX = ", full-frame artwork, no text, no letters, no words, no frame, no border, no mockup, no watermark";
+const PROMPT_SUFFIX =
+  ", main subject in the upper half, calm empty space in the lower half, full-frame artwork, no text, no letters, no words, no frame, no border, no mockup, no watermark";
 
 // Topic first, style second. Image AIs pay most attention to the first words.
 function buildPrompt(variant, snap) {
-  const subject = [snap.vibe, snap.title].map((t) => (t || "").trim()).filter(Boolean).join(", ");
+  // "violin , flute,guitar" -> "violin, flute, guitar" (clean spaces, remove empty and repeated words)
+  const things = String(snap.vibe || "")
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t, i, all) => t && all.indexOf(t) === i);
+  const subject = [...things, (snap.title || "").trim()].filter(Boolean).join(", ");
   return `${subject}, ${variant.style}${PROMPT_SUFFIX}`;
 }
 
@@ -361,6 +384,7 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
   // runRef = "which generation is the current one?" so an old run stops if a new one starts
   const runRef = useRef(0);
   const genCountRef = useRef(0);
+  const rerollRef = useRef({}); // how many times each poster was re-rolled (new seed each time)
   const bgRef = useRef({});   // the AI picture of each poster, kept so we can build the wide banner later
   const snapRef = useRef(null); // copy of the form at the time of "Generate"
 
@@ -377,12 +401,12 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
   const setField = (e) => setInfo((s) => ({ ...s, [e.target.name]: e.target.value }));
 
   // Ask OUR server for an AI background. Returns an <img> or null.
-  async function fetchBackground(variant, snap, runId) {
+  async function fetchBackground(variant, snap, runId, bump = 0) {
     const token = localStorage.getItem("clubToken");
     if (!token) return null;
 
     const prompt = buildPrompt(variant, snap);
-    const seed = variant.seed + genCountRef.current * 7; // new seed each time = new artwork
+    const seed = variant.seed + genCountRef.current * 7 + bump * 13; // new seed each time = new artwork
     const url =
       `${API_BASE}/api/ai/background?prompt=${encodeURIComponent(prompt)}` +
       `&seed=${seed}&width=768&height=1024`;
@@ -420,6 +444,7 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
     const snap = { ...info };   // freeze the form values for this run
     snapRef.current = snap;
     bgRef.current = {};
+    rerollRef.current = {};
     setError("");
     setGenerating(true);
     setSelectedId(null);
@@ -453,15 +478,16 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
     setGenerating(false);
   }
 
-  // Retry the AI art for ONE poster that stayed gradient-only
+  // Paint NEW art for ONE poster (also used to retry a poster that stayed gradient-only)
   async function retryOne(id) {
     const v = VARIANTS.find((x) => x.id === id);
     const snap = snapRef.current;
     if (!v || !snap || generating) return;
     const runId = ++runRef.current;
+    rerollRef.current[id] = (rerollRef.current[id] || 0) + 1;
     setGenerating(true);
     setPosters((list) => list.map((p) => (p.id === id ? { ...p, status: "painting" } : p)));
-    const img = await fetchBackground(v, snap, runId);
+    const img = await fetchBackground(v, snap, runId, rerollRef.current[id]);
     if (runRef.current !== runId) return;
     if (img) {
       bgRef.current[id] = img;
@@ -544,8 +570,9 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
               <input name="location" value={info.location} onChange={setField} className={inputClass} placeholder="Main Auditorium" />
             </div>
             <div>
-              <label className={labelClass}>Theme or vibe (optional)</label>
-              <input name="vibe" value={info.vibe} onChange={setField} className={inputClass} placeholder="music, robotics, football..." />
+              <label className={labelClass}>What should the picture show? (optional)</label>
+              <input name="vibe" value={info.vibe} onChange={setField} className={inputClass} placeholder="violin, flute, guitar" />
+              <p className="text-[11px] text-slate-500 mt-1 pl-1">List 2 or 3 objects or a scene. Check the spelling, the AI cannot guess misspelled words.</p>
             </div>
 
             {error && <p className="text-xs text-red-400" role="alert">{error}</p>}
@@ -592,13 +619,13 @@ export default function PosterGenerator({ onClose, onUse, defaults = {} }) {
                             <div className="text-[10px] text-slate-400">{STATUS_TEXT[p.status]}</div>
                           </div>
                           <div className="flex gap-1.5">
-                            {p.status === "fallback" && !generating && (
+                            {(p.status === "fallback" || p.status === "ai") && !generating && (
                               <button
                                 type="button"
                                 onClick={() => retryOne(p.id)}
                                 className="px-2.5 py-1 rounded-lg border border-red-500/40 text-[10px] font-bold text-red-300 hover:bg-red-500/10 transition"
                               >
-                                Retry art
+                                {p.status === "fallback" ? "Retry art" : "New art"}
                               </button>
                             )}
                             <a

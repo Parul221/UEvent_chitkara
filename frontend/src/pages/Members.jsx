@@ -46,7 +46,15 @@ export default function Members() {
   async function fetchMembers() {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/api/members`);
+      const res = await fetch(`${API_BASE}/api/members/mine`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401 || res.status === 403) {
+        localStorage.removeItem("clubToken");
+        localStorage.removeItem("clubInfo");
+        navigate("/club-login");
+        return;
+      }
       if (!res.ok) throw new Error("Failed to fetch members");
       const data = await res.json();
       setMembers(Array.isArray(data) ? data : []);

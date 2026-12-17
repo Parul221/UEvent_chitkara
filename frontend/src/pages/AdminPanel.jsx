@@ -1,4 +1,11 @@
-
+// frontend/src/pages/AdminPanel.jsx
+// ------------------------------------------------------------------
+// ADMIN PANEL (read-only). Open it at  /admin
+//   - Not logged in  -> shows the admin login form.
+//   - Logged in      -> tabs: Overview, Students, Clubs, Events, Members.
+//   - Click a student / club / event row to see every detail about it.
+// The admin token is kept in localStorage under "adminToken" (same idea as clubToken).
+// ------------------------------------------------------------------
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { API_BASE } from "../config/api";
 
@@ -18,8 +25,9 @@ const lastDay = (value) => value && Date.now() - new Date(value).getTime() < 24 
 
 function toCsv(columns, rows) {
   const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
-  const head = columns.map((c) => esc(c.label)).join(",");
-  const body = rows.map((r) => columns.map((c) => esc(c.text(r))).join(",")).join("\n");
+  const cols = columns.filter((c) => c.label); // skip the button column (no label)
+  const head = cols.map((c) => esc(c.label)).join(",");
+  const body = rows.map((r) => cols.map((c) => esc(c.text(r))).join(",")).join("\n");
   return `${head}\n${body}`;
 }
 
@@ -112,7 +120,7 @@ function DataTable({ columns, rows, onRowClick, empty = "Nothing here yet." }) {
                 className={onRowClick ? "cursor-pointer hover:bg-white/5 focus:bg-white/5 outline-none" : ""}
               >
                 {columns.map((c) => (
-                  <td key={c.label} className="px-3 py-2.5 text-slate-200 align-top whitespace-nowrap">{c.text(row)}</td>
+                  <td key={c.label} className="px-3 py-2.5 text-slate-200 align-top whitespace-nowrap">{c.render ? c.render(row) : c.text(row)}</td>
                 ))}
               </tr>
             ))}
@@ -158,8 +166,47 @@ function Section({ title, children }) {
   );
 }
 
+// ---------- "are you sure?" box for deletes ----------
+// For big deletes (a whole club) the admin must type the name first, like GitHub does.
+function ConfirmDialog({ title, message, confirmWord, busy, error, onConfirm, onCancel }) {
+  const [typed, setTyped] = useState("");
+  const ready = !confirmWord || typed.trim().toLowerCase() === confirmWord.trim().toLowerCase();
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape" && !busy) onCancel(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel, busy]);
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4" role="alertdialog" aria-modal="true" aria-label={title}>
+      <div className="w-full max-w-md rounded-3xl border border-red-500/30 bg-neutral-950 p-6 shadow-2xl">
+        <h2 className="text-base font-black">{title}</h2>
+        <p className="text-xs text-slate-300 mt-2 leading-relaxed">{message}</p>
+        {confirmWord && (
+          <div className="mt-4">
+            <label className={labelClass} htmlFor="confirm-word">Type "{confirmWord}" to confirm</label>
+            <input id="confirm-word" value={typed} onChange={(e) => setTyped(e.target.value)} className={inputClass} autoComplete="off" />
+          </div>
+        )}
+        {error && <p className="text-xs text-red-400 mt-3" role="alert">{error}</p>}
+        <div className="flex justify-end gap-2 mt-5">
+          <button type="button" onClick={onCancel} disabled={busy}
+            className="px-4 py-2 rounded-xl border border-white/10 text-xs font-bold hover:bg-white/5 disabled:opacity-50 transition">
+            Cancel
+          </button>
+          <button type="button" onClick={onConfirm} disabled={!ready || busy}
+            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-black transition">
+            {busy ? "Deleting..." : "Delete"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ---------- detail pop-up (student / club / event) ----------
-function DetailModal({ detail, api, onClose }) {
+function DetailModal({ detail, api, onClose, onDelete, locked }) {
   const [state, setState] = useState({ loading: true, error: "", data: null });
 
   useEffect(() => {
@@ -172,18 +219,21 @@ function DetailModal({ detail, api, onClose }) {
   }, [detail, api]);
 
   useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    // while the "are you sure?" box is open, Escape should close only that box
+    const onKey = (e) => { if (e.key === "Escape" && !locked) onClose(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, locked]);
 
   const { loading, error, data } = state;
   let title = "Details";
   let body = null;
+  let deletable = null; // what the Delete button will delete
 
   if (data && detail.type === "students") {
     const s = data.student;
     title = s.name || s.email;
+    deletable = s;
     body = (
       <>
         <Info items={[
@@ -210,6 +260,7 @@ function DetailModal({ detail, api, onClose }) {
   } else if (data && detail.type === "clubs") {
     const c = data.club;
     title = c.name;
+    deletable = { ...c, eventsCount: data.events.length, membersCount: data.members.length };
     body = (
       <>
         <Info items={[
@@ -245,6 +296,7 @@ function DetailModal({ detail, api, onClose }) {
   } else if (data && detail.type === "events") {
     title = data.title;
     const regs = data.registrations || [];
+    deletable = { ...data, registrationsCount: regs.length };
     body = (
       <>
         <Info items={[
@@ -270,9 +322,17 @@ function DetailModal({ detail, api, onClose }) {
       <div className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-3xl border border-white/10 bg-neutral-950 p-5 sm:p-6 shadow-2xl">
         <div className="flex items-start justify-between gap-4 mb-5">
           <h2 className="text-lg font-black break-words">{title}</h2>
-          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-lg border border-white/10 text-xs font-bold hover:bg-white/5 transition">
-            Close
-          </button>
+          <div className="flex gap-2 shrink-0">
+            {deletable && (
+              <button type="button" onClick={() => onDelete(detail.type, deletable)}
+                className="px-3 py-1.5 rounded-lg border border-red-500/40 text-xs font-bold text-red-300 hover:bg-red-500/10 transition">
+                Delete
+              </button>
+            )}
+            <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-lg border border-white/10 text-xs font-bold hover:bg-white/5 transition">
+              Close
+            </button>
+          </div>
         </div>
         {loading && <p className="text-xs text-slate-400">Loading details...</p>}
         {error && <p className="text-xs text-red-400" role="alert">{error}</p>}
@@ -344,15 +404,24 @@ function Panel({ token, email, onLogout }) {
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [pending, setPending] = useState(null); // the delete waiting for confirmation
+  const [busy, setBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   // one helper for every admin request (adds the token, logs out if it is no longer valid)
-  const api = useCallback(async (path) => {
-    const res = await fetch(`${API_BASE}/api/admin${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const api = useCallback(async (path, options = {}) => {
+    const res = await fetch(`${API_BASE}/api/admin${path}`, {
+      ...options,
+      headers: { Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+    });
     if (res.status === 401 || res.status === 403) {
       onLogout();
       throw new Error("Session expired. Please sign in again.");
     }
-    if (!res.ok) throw new Error(`Request failed (${res.status})`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `Request failed (${res.status})`);
+    }
     return res.json();
   }, [token, onLogout]);
 
@@ -374,8 +443,60 @@ function Panel({ token, email, onLogout }) {
   useEffect(() => { load(); }, [load]);
 
   const closeDetail = useCallback(() => setDetail(null), []);
+  const cancelDelete = useCallback(() => { setPending(null); setDeleteError(""); }, []);
+
+  // Step 1: the admin clicked Delete -> remember what and ask "are you sure?"
+  const requestDelete = useCallback((kind, item) => {
+    setDeleteError("");
+    if (kind === "students") {
+      setPending({ kind, id: item._id, title: "Delete this student?",
+        message: `${item.name || item.email} (${item.email}) will be removed. Their past event registrations stay on the events, and they can create a new account by logging in again.` });
+    } else if (kind === "clubs") {
+      setPending({ kind, id: item._id, confirmWord: item.name, title: "Delete this club?",
+        message: `"${item.name}" will be removed together with its ${item.eventsCount ?? 0} event(s) and ${item.membersCount ?? 0} member(s). This cannot be undone.` });
+    } else if (kind === "events") {
+      setPending({ kind, id: item._id, title: "Delete this event?",
+        message: `"${item.title}" and its ${item.registrationsCount ?? 0} registration(s) will be deleted. This cannot be undone.` });
+    } else if (kind === "members") {
+      setPending({ kind, id: item._id, title: "Remove this member?",
+        message: `"${item.name}"${item.clubName ? ` will be removed from ${item.clubName}` : " will be removed"}.` });
+    }
+  }, []);
+
+  // Step 2: the admin confirmed -> really delete, then reload the lists
+  async function performDelete() {
+    if (!pending) return;
+    setBusy(true);
+    setDeleteError("");
+    try {
+      await api(`/${pending.kind}/${pending.id}`, { method: "DELETE" });
+      setPending(null);
+      setDetail(null);
+      await load();
+    } catch (err) {
+      setDeleteError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
   const current = TABS.find((t) => t.id === tab);
   const rows = tab === "overview" ? [] : data[tab];
+
+  // the Members table gets an extra "Delete" button column
+  const columns = useMemo(() => {
+    if (!current || !current.cols) return [];
+    if (current.id !== "members") return current.cols;
+    return [...current.cols, {
+      label: "",
+      text: () => "",
+      render: (m) => (
+        <button type="button" onClick={() => requestDelete("members", m)}
+          className="px-2.5 py-1 rounded-lg border border-red-500/40 text-[10px] font-bold text-red-300 hover:bg-red-500/10 transition">
+          Delete
+        </button>
+      ),
+    }];
+  }, [current, requestDelete]);
 
   const filtered = useMemo(() => {
     if (!current || !current.cols) return [];
@@ -386,7 +507,7 @@ function Panel({ token, email, onLogout }) {
 
   async function copyCsv() {
     try {
-      await navigator.clipboard.writeText(toCsv(current.cols, filtered));
+      await navigator.clipboard.writeText(toCsv(columns, filtered));
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -467,7 +588,7 @@ function Panel({ token, email, onLogout }) {
               </button>
             </div>
             <DataTable
-              columns={current.cols}
+              columns={columns}
               rows={filtered}
               empty={loading ? "Loading..." : `No ${current.label.toLowerCase()} found.`}
               onRowClick={current.detail ? (row) => setDetail({ type: current.detail, id: row._id }) : undefined}
@@ -477,7 +598,11 @@ function Panel({ token, email, onLogout }) {
         )}
       </main>
 
-      {detail && <DetailModal detail={detail} api={api} onClose={closeDetail} />}
+      {detail && <DetailModal detail={detail} api={api} onClose={closeDetail} onDelete={requestDelete} locked={Boolean(pending)} />}
+      {pending && (
+        <ConfirmDialog title={pending.title} message={pending.message} confirmWord={pending.confirmWord}
+          busy={busy} error={deleteError} onConfirm={performDelete} onCancel={cancelDelete} />
+      )}
     </div>
   );
 }

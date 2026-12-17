@@ -1,5 +1,6 @@
 // backend/server.js
 require("dotenv").config();
+const crypto = require("crypto");
 const express = require("express");
 const http = require("http");
 const WebSocket = require("ws");
@@ -15,20 +16,30 @@ const User = require("./models/User");
 const app = express();
 connectDB();
 
+// Hosts like Render put a proxy in front of the app. This makes req.ip the real visitor IP
+// (the admin login limiter needs it).
 app.set("trust proxy", 1);
 
 // Accept larger payloads (base64 images)
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-app.use(cors());
-app.use("/api/admin", require("./routes/adminRoutes")(JWT_SECRET));
+
+// CORS: set CORS_ORIGIN in .env to your frontend address (comma separated for several),
+// e.g. CORS_ORIGIN=https://uevents.vercel.app   If it is not set, every origin is allowed.
+const corsOrigins = (process.env.CORS_ORIGIN || "").split(",").map((s) => s.trim()).filter(Boolean);
+app.use(cors(corsOrigins.length ? { origin: corsOrigins } : undefined));
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-const JWT_SECRET = process.env.JWT_SECRET || "replace_with_your_secret";
-
-
+// The secret that signs club and admin tokens. It must come from .env.
+// If it is missing we use a RANDOM secret (never a guessable default like "replace_with_your_secret"),
+// which means logins stop working after every restart, so set JWT_SECRET in .env and on Render.
+let JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  JWT_SECRET = crypto.randomBytes(32).toString("hex");
+  console.warn("WARNING: JWT_SECRET is not set in .env. Using a random secret for this run only.");
+}
 
 // ---------- Schemas & Models ----------
 const { Schema } = mongoose;
@@ -41,6 +52,8 @@ const EventSchema = new Schema({
   attendees: { type: Number, default: 0 },
   description: String,
   image: String, // base64 dataURL or image URL
+  clubId: { type: Schema.Types.ObjectId, ref: "Club", default: null, index: true }, // OWNER club
+  clubName: String,
   registrations: [
     {
       name: String,
@@ -75,6 +88,7 @@ const MemberSchema = new Schema({
   joinedAt: { type: Date, default: Date.now },
   avatar: String, // base64 or url
   meta: Schema.Types.Mixed,
+  clubId: { type: Schema.Types.ObjectId, ref: "Club", default: null, index: true }, // OWNER club
 });
 const Member = mongoose.model("Member", MemberSchema);
 
@@ -109,7 +123,13 @@ function toStudentProfile(user) {
   };
 }
 
+// Find a club by email ignoring upper/lower case ("Football@x.com" = "football@x.com").
+// Old clubs were saved with whatever case the user typed, so we cannot just lowercase the search.
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const findClubByEmail = (email) => Club.findOne({ email: new RegExp(`^${escapeRegex(email)}$`, "i") });
+
 // ---------- Auth middleware ----------
+// Checks the token is real and not expired. (Who is allowed to do WHAT is decided by the routes.)
 function authenticateToken(req, res, next) {
   const authHeader = req.headers["authorization"];
   if (!authHeader) return res.status(401).json({ error: "Missing Authorization header" });
@@ -126,9 +146,13 @@ function authenticateToken(req, res, next) {
 }
 
 // ---------- Routes ----------
+// IMPORTANT: these lines must stay BELOW the models and JWT_SECRET above (they use them),
+// and ABOVE the "/api/events/:id" routes below (so "/api/events/mine" is not read as an id).
 app.use("/api/auth", authRoutes);
 app.use("/api/protected", protectedRoutes);
-app.use("/api/ai", require("./routes/aiRoutes")(authenticateToken));
+app.use("/api/ai", require("./routes/aiRoutes")(authenticateToken)); // AI poster backgrounds
+app.use("/api/admin", require("./routes/adminRoutes")(JWT_SECRET)); // admin panel API
+app.use("/api", require("./routes/clubOwnedRoutes")(authenticateToken, broadcast)); // club-owned events + members
 
 // Basic health
 app.get("/", (req, res) => res.send("Backend up"));
@@ -140,17 +164,21 @@ app.post("/api/club-register", async (req, res) => {
     if (!name || !email || !password) {
       return res.status(400).json({ error: "Club name, email and password are required." });
     }
-    if (!/\S+@\S+\.\S+/.test(email)) {
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (!/\S+@\S+\.\S+/.test(cleanEmail)) {
       return res.status(400).json({ error: "Invalid email format." });
     }
+    if (String(password).length < 6) {
+      return res.status(400).json({ error: "Password must be at least 6 characters." });
+    }
 
-    const exists = await Club.findOne({ email });
+    const exists = await findClubByEmail(cleanEmail);
     if (exists) return res.status(400).json({ error: "Club already registered." });
 
     const club = await Club.create({
-      name,
-      email,
-      password: await bcrypt.hash(password, 10),
+      name: String(name).trim(),
+      email: cleanEmail,
+      password: await bcrypt.hash(String(password), 10),
       organizer: organizer || "",
       description: description || "",
     });
@@ -166,25 +194,31 @@ app.post("/api/club-register", async (req, res) => {
 
 // Club login - returns JWT + club info
 app.post("/api/club-login", async (req, res) => {
-  const { email, password } = req.body ?? {};
-  if (!email || !password) return res.status(400).json({ error: "Email and password are required." });
-  if (!/\S+@\S+\.\S+/.test(email)) return res.status(400).json({ error: "Invalid email format." });
+  try {
+    const { email, password } = req.body ?? {};
+    if (!email || !password) return res.status(400).json({ error: "Email and password are required." });
+    const cleanEmail = String(email).trim();
+    if (!/\S+@\S+\.\S+/.test(cleanEmail)) return res.status(400).json({ error: "Invalid email format." });
 
-  const club = await Club.findOne({ email });
-  if (club && !(await bcrypt.compare(password, club.password))) {
-    return res.status(401).json({ error: "Invalid club credentials." });
+    const club = await findClubByEmail(cleanEmail);
+    // Unknown email OR wrong password gives the SAME answer, so nobody can find out which emails exist.
+    if (!club || !(await bcrypt.compare(String(password), club.password))) {
+      return res.status(401).json({ error: "Invalid club credentials." });
+    }
+
+    const clubPayload = { id: club._id, name: club.name, email: club.email, role: "club" };
+    const token = jwt.sign(clubPayload, JWT_SECRET, { expiresIn: "2h" });
+    return res.json({ token, club: clubPayload });
+  } catch (err) {
+    console.error("POST /api/club-login error:", err);
+    return res.status(500).json({ error: "Login failed" });
   }
-
-  const clubPayload = club
-    ? { id: club._id, name: club.name, email: club.email, role: "club" }
-    : { id: 1, name: "Demo Club", email, role: "club" };
-  const token = jwt.sign(clubPayload, JWT_SECRET, { expiresIn: "2h" });
-  return res.json({ token, club: clubPayload });
 });
 
 // Updates endpoints (existing)
 app.post("/api/add-update", authenticateToken, (req, res) => {
-  const { event, update } = req.body;
+  if (!req.club || req.club.role !== "club") return res.status(403).json({ error: "Club accounts only" });
+  const { event, update } = req.body ?? {};
   if (!event || !update) return res.status(400).json({ error: "event and update required" });
   const newUpdate = { id: updates.length + 1, event, update };
   updates.push(newUpdate);
@@ -193,7 +227,9 @@ app.post("/api/add-update", authenticateToken, (req, res) => {
 });
 app.get("/api/updates", (req, res) => res.json(updates));
 
-// ---------- Events API ----------
+// ---------- Events API (public reads + student registration) ----------
+// Creating, editing and deleting events/members (club only, owner only) lives in
+// routes/clubOwnedRoutes.js
 
 // GET /api/events  -> list all events (public)
 app.get("/api/events", async (req, res) => {
@@ -209,6 +245,7 @@ app.get("/api/events", async (req, res) => {
 // GET /api/events/:id -> event details (public)
 app.get("/api/events/:id", async (req, res) => {
   try {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: "Event not found" });
     const ev = await Event.findById(req.params.id).lean();
     if (!ev) return res.status(404).json({ error: "Event not found" });
     res.json(ev);
@@ -229,6 +266,7 @@ app.post("/api/events/:id/register", async (req, res) => {
       return res.status(400).json({ error: "Invalid email format." });
     }
 
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: "Event not found" });
     const ev = await Event.findById(req.params.id);
     if (!ev) return res.status(404).json({ error: "Event not found" });
 
@@ -292,66 +330,7 @@ app.post("/api/events/:id/register", async (req, res) => {
   }
 });
 
-// POST /api/events -> create event (protected)
-app.post("/api/events", authenticateToken, async (req, res) => {
-  try {
-    const ev = new Event({
-      title: req.body.title,
-      date: req.body.date,
-      time: req.body.time,
-      location: req.body.location,
-      attendees: req.body.attendees || 0,
-      description: req.body.description || "",
-      image: req.body.image || "",
-      createdAt: new Date(),
-    });
-    await ev.save();
-    // also broadcast
-    broadcast({ type: "event_created", event: ev });
-    res.json(ev);
-  } catch (err) {
-    console.error("POST /api/events error:", err);
-    res.status(500).json({ error: "Failed to create event" });
-  }
-});
-
-// PUT /api/events/:id -> update event (protected)
-app.put("/api/events/:id", authenticateToken, async (req, res) => {
-  try {
-    const update = {
-      title: req.body.title,
-      date: req.body.date,
-      time: req.body.time,
-      location: req.body.location,
-      attendees: req.body.attendees,
-      description: req.body.description,
-      image: req.body.image,
-      updatedAt: new Date(),
-    };
-    const ev = await Event.findByIdAndUpdate(req.params.id, update, { new: true });
-    if (!ev) return res.status(404).json({ error: "Event not found" });
-    broadcast({ type: "event_updated", event: ev });
-    res.json(ev);
-  } catch (err) {
-    console.error("PUT /api/events/:id error:", err);
-    res.status(500).json({ error: "Failed to update event" });
-  }
-});
-
-// DELETE /api/events/:id -> delete (protected)
-app.delete("/api/events/:id", authenticateToken, async (req, res) => {
-  try {
-    const ev = await Event.findByIdAndDelete(req.params.id);
-    if (!ev) return res.status(404).json({ error: "Event not found" });
-    broadcast({ type: "event_deleted", id: req.params.id });
-    res.json({ success: true });
-  } catch (err) {
-    console.error("DELETE /api/events/:id error:", err);
-    res.status(500).json({ error: "Failed to delete event" });
-  }
-});
-
-// ---------- Members API ----------
+// ---------- Members API (public reads) ----------
 
 // GET /api/members -> list members (public)
 app.get("/api/members", async (req, res) => {
@@ -367,6 +346,7 @@ app.get("/api/members", async (req, res) => {
 // GET /api/members/:id -> single member (public)
 app.get("/api/members/:id", async (req, res) => {
   try {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: "Member not found" });
     const mem = await Member.findById(req.params.id).lean();
     if (!mem) return res.status(404).json({ error: "Member not found" });
     res.json(mem);
@@ -376,53 +356,26 @@ app.get("/api/members/:id", async (req, res) => {
   }
 });
 
-// POST /api/members -> create (protected)
-app.post("/api/members", authenticateToken, async (req, res) => {
-  try {
-    const m = new Member({
-      name: req.body.name,
-      email: req.body.email,
-      role: req.body.role,
-      avatar: req.body.avatar || "",
-      meta: req.body.meta || {},
-    });
-    await m.save();
-    res.json(m);
-  } catch (err) {
-    console.error("POST /api/members error:", err);
-    res.status(500).json({ error: "Failed to create member" });
-  }
-});
-
-// PUT /api/members/:id -> update (protected)
-app.put("/api/members/:id", authenticateToken, async (req, res) => {
-  try {
-    const m = await Member.findByIdAndUpdate(req.params.id, req.body, { new: true });
-    if (!m) return res.status(404).json({ error: "Member not found" });
-    res.json(m);
-  } catch (err) {
-    console.error("PUT /api/members/:id error:", err);
-    res.status(500).json({ error: "Failed to update member" });
-  }
-});
-
-// DELETE /api/members/:id -> delete (protected)
-app.delete("/api/members/:id", authenticateToken, async (req, res) => {
-  try {
-    await Member.findByIdAndDelete(req.params.id);
-    res.json({ success: true });
-  } catch (err) {
-    console.error("DELETE /api/members/:id error:", err);
-    res.status(500).json({ error: "Failed to delete member" });
-  }
-});
-
 // ---------- WebSocket ----------
 wss.on("connection", (ws) => {
   console.log("New client connected");
   // send current updates buffer on connect
   ws.send(JSON.stringify(updates));
   ws.on("close", () => console.log("Client disconnected"));
+});
+
+// ---------- Error handler (must be the LAST app.use) ----------
+// Without it, errors like "image too large" come back as an HTML page instead of JSON.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || err.statusCode || 500;
+  if (status >= 500) console.error("Unhandled error:", err);
+  res.status(status).json({
+    error:
+      status === 413 ? "The image or request is too large (limit 10 MB)."
+      : status < 500 ? "Bad request."
+      : "Something went wrong.",
+  });
 });
 
 // Start server

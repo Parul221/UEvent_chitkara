@@ -1,8 +1,34 @@
+// backend/routes/adminRoutes.js
+// ------------------------------------------------------------------
+// ADMIN API (read-only). What it gives the admin panel:
+//   POST /api/admin/login        -> admin email + password -> admin JWT
+//   GET  /api/admin/stats        -> totals (students, clubs, events, registrations...)
+//   GET  /api/admin/students     -> every student (+ last login, login count, registrations)
+//   GET  /api/admin/students/:id -> one student + the events they registered for
+//   GET  /api/admin/clubs        -> every club (+ events / members / registrations counts)
+//   GET  /api/admin/clubs/:id    -> one club + its events + its members
+//   GET  /api/admin/events       -> every event (+ owner club, registration count)
+//   GET  /api/admin/events/:id   -> one event + full registrants list
+//   GET  /api/admin/members      -> every club member (+ which club)
+//   DELETE /api/admin/events/:id   -> delete an event (and its registrations)
+//   DELETE /api/admin/members/:id  -> remove a club member
+//   DELETE /api/admin/students/:id -> delete a student account
+//   DELETE /api/admin/clubs/:id    -> delete a club AND all its events + members
+//
+// HOW IS THE ADMIN PROTECTED?
+//   1. The admin email/password live ONLY in the .env file (never in the code or GitHub).
+//   2. Login returns a JWT with role: "admin" (club tokens say "club", so they cannot get in).
+//   3. Every route below runs requireAdmin first: verify the JWT, then check role === "admin".
+//   4. Every delete is written to the server log (who deleted what).
+//   5. Password hashes are NEVER sent (we remove the password field from every response).
+//   6. Login attempts are limited, so nobody can guess the password by trying thousands.
+// ------------------------------------------------------------------
 const express = require("express");
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 const User = require("../models/User");
+const Otp = require("../models/Otp");
 
 module.exports = function createAdminRouter(JWT_SECRET) {
   const router = express.Router();
@@ -197,6 +223,53 @@ module.exports = function createAdminRouter(JWT_SECRET) {
     ]);
     const names = new Map(clubs.map((c) => [String(c._id), c.name]));
     res.json(members.map((m) => ({ ...m, clubName: names.get(String(m.clubId)) || "" })));
+  }));
+
+  // ---------- delete (admin power) ----------
+  // A short line in the server log for every delete: "who deleted what".
+  const audit = (req, text) => console.log(`[ADMIN ${req.admin.email}] ${text}`);
+  const badId = (req) => !mongoose.isObjectIdOrHexString(req.params.id);
+
+  router.delete("/events/:id", asyncRoute(async (req, res) => {
+    if (badId(req)) return res.status(404).json({ error: "Event not found" });
+    const event = await Event.findByIdAndDelete(req.params.id);
+    if (!event) return res.status(404).json({ error: "Event not found" });
+    audit(req, `deleted event "${event.title}" (${event._id})`);
+    res.json({ success: true });
+  }));
+
+  router.delete("/members/:id", asyncRoute(async (req, res) => {
+    if (badId(req)) return res.status(404).json({ error: "Member not found" });
+    const member = await Member.findByIdAndDelete(req.params.id);
+    if (!member) return res.status(404).json({ error: "Member not found" });
+    audit(req, `deleted member "${member.name}" (${member._id})`);
+    res.json({ success: true });
+  }));
+
+  router.delete("/students/:id", asyncRoute(async (req, res) => {
+    if (badId(req)) return res.status(404).json({ error: "Student not found" });
+    const student = await User.findByIdAndDelete(req.params.id);
+    if (!student) return res.status(404).json({ error: "Student not found" });
+    await Otp.deleteMany({ email: student.email }); // remove any pending login code too
+    audit(req, `deleted student ${student.email} (${student._id})`);
+    res.json({ success: true });
+  }));
+
+  // Deleting a club also deletes its events and members. Otherwise they would be left
+  // behind with an owner that no longer exists, and nobody could edit them.
+  router.delete("/clubs/:id", asyncRoute(async (req, res) => {
+    if (badId(req)) return res.status(404).json({ error: "Club not found" });
+    const club = await Club.findById(req.params.id).select("name").lean();
+    if (!club) return res.status(404).json({ error: "Club not found" });
+    const [events, members] = await Promise.all([
+      Event.deleteMany({ clubId: club._id }),
+      Member.deleteMany({ clubId: club._id }),
+    ]);
+    await Club.findByIdAndDelete(club._id);
+    const deletedEvents = (events && events.deletedCount) || 0;
+    const deletedMembers = (members && members.deletedCount) || 0;
+    audit(req, `deleted club "${club.name}" (${club._id}) with ${deletedEvents} event(s) and ${deletedMembers} member(s)`);
+    res.json({ success: true, deletedEvents, deletedMembers });
   }));
 
   return router;

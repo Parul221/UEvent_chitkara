@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import { API_BASE } from "../config/api";
 import BackButton from "../components/BackButton";
 import PosterGenerator from "../components/PosterGenerator";
-
 import {
   LayoutDashboard,
   CalendarPlus2,
@@ -70,21 +69,32 @@ export default function ClubDashboard() {
 
   const token = localStorage.getItem("clubToken");
   const clubInfo = JSON.parse(localStorage.getItem("clubInfo") || "{}");
+  // cache key is PER CLUB, otherwise two clubs on the same browser would share cached events
+  const cacheKey = `club_events_v2_${clubInfo.id || "guest"}`;
 
   // Fetch events from backend, fallback to localStorage
   async function fetchEvents() {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/api/events`);
+      const res = await fetch(`${API_BASE}/api/events/mine`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401 || res.status === 403) {
+        // not logged in, or the 2-hour club login has expired
+        localStorage.removeItem("clubToken");
+        localStorage.removeItem("clubInfo");
+        navigate("/club-login");
+        return;
+      }
       if (!res.ok) throw new Error("API not available");
       const data = await res.json();
       const normalized = data.map((e) => ({ ...(e || {}), id: e._id || e.id }));
       setEvents(normalized);
-      localStorage.setItem("club_events_v2", JSON.stringify(normalized));
+      localStorage.setItem(cacheKey, JSON.stringify(normalized));
     } catch (err) {
       console.warn("fetchEvents fallback to localStorage:", err);
       try {
-        const raw = localStorage.getItem("club_events_v2");
+        const raw = localStorage.getItem(cacheKey);
         setEvents(raw ? JSON.parse(raw) : []);
       } catch {
         setEvents([]);
@@ -99,7 +109,7 @@ export default function ClubDashboard() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("club_events_v2", JSON.stringify(events));
+    localStorage.setItem(cacheKey, JSON.stringify(events));
   }, [events]);
 
   const stats = useMemo(() => {
@@ -803,15 +813,14 @@ export default function ClubDashboard() {
                   className="w-full glass-input p-3 mt-1 rounded-xl text-xs text-white border border-white/10 focus:border-red-500/50 outline-none resize-none"
                 />
               </div>
-              
-            {showPoster && (
-  <PosterGenerator
-    onClose={() => setShowPoster(false)}
-    defaults={{ clubName: clubInfo.name, title: form.title, date: form.date, time: form.time, location: form.location }}
-    onUse={(dataUrl) => { setImagePreview(dataUrl); setForm((s) => ({ ...s, image: dataUrl })); }}
-  />
-)}
 
+              {showPoster && (
+                <PosterGenerator
+                  onClose={() => setShowPoster(false)}
+                  defaults={{ clubName: clubInfo.name, title: form.title, date: form.date, time: form.time, location: form.location }}
+                  onUse={(dataUrl) => { setImagePreview(dataUrl); setForm((s) => ({ ...s, image: dataUrl })); }}
+                />
+              )}
               {/* Cover Artwork Uploader */}
               <div>
                 <label className="text-[10px] font-bold text-slate-400 tracking-wider uppercase pl-1">Event Banner Artwork</label>
@@ -834,15 +843,14 @@ export default function ClubDashboard() {
                         className="px-2.5 py-1 rounded-lg border border-white/10 text-[10px] font-bold hover:bg-white/5 transition"
                       >
                         Remove Cover
-
                       </button>
                       <button
-  type="button"
-  onClick={() => setShowPoster(true)}
-  className="px-2.5 py-1 rounded-lg border border-red-500/40 text-[10px] font-bold text-red-300 hover:bg-red-500/10 transition"
->
-  Create poster with AI
-</button>
+                        type="button"
+                        onClick={() => setShowPoster(true)}
+                        className="px-2.5 py-1 rounded-lg border border-red-500/40 text-[10px] font-bold text-red-300 hover:bg-red-500/10 transition"
+                      >
+                        Create poster with AI
+                      </button>
                     </div>
                   </div>
                 </div>
